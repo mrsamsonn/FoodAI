@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>FoodAI Tracker</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>FoodAI Pantry Tracker</h1>
+        <p class="lead">Real-time pantry/fridge movement tracking with review-assisted learning.</p>
+      </div>
+      <div class="filters"><a href="{{ dashboard_url }}">Dashboard</a></div>
+    </header>
+
+    <div class="layout">
+      <section class="card">
+        <div class="card-head">
+          <h2>Live Door View</h2>
+          <label class="inline">Camera <input id="cam-idx" type="number" min="0" value="{{ default_camera_index }}" /></label>
+        </div>
+
+        <div class="feed-wrap">
+          <img id="live-feed" class="live-feed" src="/api/stream?camera={{ default_camera_index }}" alt="live" />
+          <div class="door-overlay">
+            <div class="zone-zone zone-out" id="zone-out"></div>
+            <div class="zone-zone zone-in" id="zone-in"></div>
+            <div id="door-line" class="door-line"></div>
+            <div id="line-readout" class="line-readout">LINE X = 0.50</div>
+            <div class="zone-chip chip-out" id="chip-out">OUTSIDE / EXIT SIDE</div>
+            <div class="zone-chip chip-in" id="chip-in">INSIDE / PANTRY SIDE</div>
+          </div>
+        </div>
+
+        <div id="vision-err" class="vision-err" hidden></div>
+        <p id="vision-meta" class="hint"></p>
+
+        <h3>Seeing Now</h3>
+        <ul id="det-list" class="det-list"><li class="item-meta">Loading...</li></ul>
+
+        <h3>Door Events</h3>
+        <ul id="evt-list" class="det-list"><li class="item-meta">No events yet.</li></ul>
+
+        <h3>Detected Counts</h3>
+        <ul id="count-list" class="det-list"><li class="item-meta">No counts yet.</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>Inventory</h2>
+        <ul id="inventory-list" class="inventory-list"></ul>
+        <p id="inventory-empty" class="item-meta">No active items.</p>
+
+        <h3>Add Item</h3>
+        <form method="post" action="/items" class="row">
+          <input name="name" required placeholder="name" />
+          <select name="location">
+            <option value="pantry">pantry</option>
+            <option value="fridge">fridge</option>
+          </select>
+          <input name="best_before" type="date" />
+          <input name="notes" placeholder="notes" />
+          <button type="submit">Add</button>
+        </form>
+      </section>
+    </div>
+
+    <script>
+      window.addEventListener("DOMContentLoaded", function () {
+        const errEl = document.getElementById("vision-err");
+        const listEl = document.getElementById("det-list");
+        const metaEl = document.getElementById("vision-meta");
+        const evtEl = document.getElementById("evt-list");
+        const countEl = document.getElementById("count-list");
+        const invListEl = document.getElementById("inventory-list");
+        const invEmptyEl = document.getElementById("inventory-empty");
+        const lineEl = document.getElementById("door-line");
+        const readoutEl = document.getElementById("line-readout");
+        const zoneOut = document.getElementById("zone-out");
+        const zoneIn = document.getElementById("zone-in");
+
+        function esc(s) {
+          const d = document.createElement("div");
+          d.textContent = String(s ?? "");
+          return d.innerHTML;
+        }
+
+        function updateOverlay(cal) {
+          if (!cal || !lineEl || !readoutEl || !zoneOut || !zoneIn) return;
+          const x = Math.min(0.95, Math.max(0.05, Number(cal.line_x || 0.5)));
+          const side = String(cal.inside_side || "right");
+          lineEl.style.left = (x * 100).toFixed(1) + "%";
+          readoutEl.style.left = (x * 100).toFixed(1) + "%";
+          readoutEl.textContent = "LINE X = " + x.toFixed(2);
+          if (side === "right") {
+            zoneOut.style.left = "0%";
+            zoneOut.style.width = (x * 100).toFixed(1) + "%";
+            zoneIn.style.left = (x * 100).toFixed(1) + "%";
+            zoneIn.style.width = (100 - x * 100).toFixed(1) + "%";
+          } else {
+            zoneIn.style.left = "0%";
+            zoneIn.style.width = (x * 100).toFixed(1) + "%";
+            zoneOut.style.left = (x * 100).toFixed(1) + "%";
+            zoneOut.style.width = (100 - x * 100).toFixed(1) + "%";
+          }
+        }
+
+        function render(data) {
+          if (!data) return;
+          if (data.error) {
+            errEl.hidden = false;
+            errEl.textContent = data.error;
+          } else {
+            errEl.hidden = true;
+          }
+
+          const dets = data.detections || [];
+          listEl.innerHTML = dets.length
+            ? dets
+                .map(function (d) {
+                  const ema = typeof d.ema_conf === "number" ? " · EMA " + (d.ema_conf * 100).toFixed(0) + "%" : "";
+                  return "<li><strong>" + esc(d.name) + "</strong> · " + (Number(d.conf || 0) * 100).toFixed(0) + "% now" + ema + "</li>";
+                })
+                .join("")
+            : "<li class='item-meta'>No detections.</li>";
+
+          const tr = ((data.ai_metrics || {}).trend_24h || {});
+          metaEl.textContent =
+            "Inference " + Number(data.inference_ms || 0).toFixed(1) + " ms · camera " + Number(data.camera_index || 0) + (tr.direction ? " · 24h trend: " + tr.direction : "");
+
+          evtEl.innerHTML =
+            (data.events || [])
+              .slice(0, 10)
+              .map(function (e) {
+                return "<li><strong>" + esc(e.direction || "?") + "</strong> · " + esc(e.name || "unknown") + " · qty " + Number(e.qty || 0) + "</li>";
+              })
+              .join("") || "<li class='item-meta'>No events yet.</li>";
+
+          countEl.innerHTML =
+            (data.counts || [])
+              .map(function (c) {
+                return "<li><strong>" + esc(c.name) + "</strong> · qty " + Number(c.qty || 0) + "</li>";
+              })
+              .join("") || "<li class='item-meta'>No counts yet.</li>";
+
+          const items = data.items || [];
+          if (!items.length) {
+            invListEl.innerHTML = "";
+            invEmptyEl.style.display = "";
+          } else {
+            invEmptyEl.style.display = "none";
+            const g = {};
+            items.forEach(function (i) {
+              const k = String(i.name || "Unknown");
+              g[k] = (g[k] || 0) + 1;
+            });
+            invListEl.innerHTML = Object.keys(g)
+              .sort(function (a, b) {
+                return g[b] - g[a];
+              })
+              .map(function (n) {
+                return "<li><strong>" + esc(n) + "</strong><div class='item-meta'>qty " + g[n] + "</div></li>";
+              })
+              .join("");
+          }
+
+          updateOverlay(data.calibration || {});
+        }
+
+        function tick() {
+          fetch("/api/vision")
+            .then((r) => r.json())
+            .then(render)
+            .catch(function () {
+              errEl.hidden = false;
+              errEl.textContent = "Could not read /api/vision";
+            });
+        }
+
+        setInterval(tick, 1000);
+        tick();
+      });
+    </script>
+  </body>
+</html>

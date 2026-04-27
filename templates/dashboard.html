@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>AI Dashboard</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  </head>
+  <body class="dashboard-page">
+    <header class="topbar">
+      <div>
+        <h1>AI Performance Dashboard</h1>
+        <p class="lead">Review uncertain events and improve both direction and classification quality.</p>
+      </div>
+      <div class="filters"><a href="/">Back to tracker</a></div>
+    </header>
+
+    <div class="layout layout-dashboard">
+      <section class="card card-wide">
+        <h2>Mean Confidence & Inference (48h)</h2>
+        <div class="metrics-chart-wrap"><canvas id="trend-chart" height="220"></canvas></div>
+        <p id="trend-summary" class="item-meta"></p>
+      </section>
+
+      <section class="card">
+        <h2>Core Metrics</h2>
+        <ul id="core-metrics" class="det-list"><li class="item-meta">Loading...</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>Confidence Trend (24h)</h2>
+        <ul id="trend-metrics" class="det-list"><li class="item-meta">Loading...</li></ul>
+      </section>
+
+      <section class="card">
+        <h2>Per-class EMA</h2>
+        <div id="class-table" class="table-scroll"></div>
+      </section>
+
+      <section class="card">
+        <h2>Direction Review Queue</h2>
+        <div id="review-queue-direction" class="review-queue"></div>
+      </section>
+      <section class="card">
+        <h2>Classification Review Queue</h2>
+        <div id="review-queue-class" class="review-queue"></div>
+      </section>
+    </div>
+
+    <script>
+      (function () {
+        const core = document.getElementById("core-metrics");
+        const trendEl = document.getElementById("trend-metrics");
+        const classTable = document.getElementById("class-table");
+        const queueDir = document.getElementById("review-queue-direction");
+        const queueCls = document.getElementById("review-queue-class");
+        const summary = document.getElementById("trend-summary");
+        const canvas = document.getElementById("trend-chart");
+        let chart = null;
+
+        function esc(s) {
+          const d = document.createElement("div");
+          d.textContent = String(s ?? "");
+          return d.innerHTML;
+        }
+
+        function hasActiveReviewInput() {
+          const a = document.activeElement;
+          return !!(a && a.classList && a.classList.contains("review-name-input"));
+        }
+
+        function sendReview(id, payload) {
+          const f = new FormData();
+          f.set("correct", payload.correct ? "true" : "false");
+          if (typeof payload.directionCorrect === "boolean") {
+            f.set("direction_correct", payload.directionCorrect ? "true" : "false");
+          }
+          if (typeof payload.classCorrect === "boolean") {
+            f.set("class_correct", payload.classCorrect ? "true" : "false");
+          }
+          if (payload.name) f.set("name_override", payload.name);
+          return fetch("/api/review/" + Number(id), { method: "POST", body: f });
+        }
+
+        function draw(ts) {
+          if (!canvas || !window.Chart) return;
+          const rows = (ts || []).filter((r) => r.mean_conf != null);
+          if (!rows.length) {
+            if (chart) {
+              chart.destroy();
+              chart = null;
+            }
+            return;
+          }
+          const labels = rows.map((r) => String(r.ts || "").slice(5, 16));
+          const conf = rows.map((r) => Number(r.mean_conf));
+          const ms = rows.map((r) => (r.inference_ms != null ? Number(r.inference_ms) : null));
+          if (chart) {
+            chart.data.labels = labels;
+            chart.data.datasets[0].data = conf;
+            chart.data.datasets[1].data = ms;
+            chart.update("none");
+            return;
+          }
+          chart = new Chart(canvas.getContext("2d"), {
+            type: "line",
+            data: {
+              labels,
+              datasets: [
+                { label: "Mean conf", data: conf, yAxisID: "y", borderColor: "rgba(61,158,239,.95)", backgroundColor: "rgba(61,158,239,.18)", fill: true, tension: 0.2, pointRadius: 0 },
+                { label: "Inference ms", data: ms, yAxisID: "y1", borderColor: "rgba(93,214,141,.9)", borderDash: [4, 3], tension: 0.2, pointRadius: 0 },
+              ],
+            },
+            options: { responsive: true, maintainAspectRatio: false, scales: { y: { min: 0, max: 1 }, y1: { position: "right", grid: { drawOnChartArea: false } } } },
+          });
+        }
+
+        function render(d) {
+          if (!d) return;
+          const tr = d.confidence_trend_24h || {};
+          const last = d.last_metric_sample || {};
+          core.innerHTML =
+            "<li><strong>Inference</strong> · " + Number(d.inference_ms || 0).toFixed(1) + " ms</li>" +
+            "<li><strong>Pending reviews</strong> · " + Number(d.pending_reviews_count || 0) + "</li>" +
+            "<li><strong>Direction pending</strong> · " + Number(d.pending_direction_count || 0) + "</li>" +
+            "<li><strong>Classification pending</strong> · " + Number(d.pending_class_count || 0) + "</li>" +
+            "<li><strong>Need name (unknown)</strong> · " + Number(d.unknown_pending || 0) + "</li>" +
+            "<li><strong>Acceptance</strong> · " + Number(d.acceptance_pct || 0).toFixed(1) + "%</li>" +
+            "<li><strong>Last sample</strong> · " + (last.mean_conf != null ? Number(last.mean_conf).toFixed(2) : "n/a") + "</li>";
+
+          trendEl.innerHTML =
+            "<li><strong>Trend</strong> · " + esc(tr.direction || "flat") + "</li>" +
+            "<li><strong>Delta</strong> · " + Number(tr.delta_mean_conf || 0).toFixed(3) + "</li>";
+          summary.textContent = tr.direction === "up" ? "Average confidence is rising." : tr.direction === "down" ? "Confidence is slipping." : "Trend is flat.";
+
+          const pc = d.per_class_confidence || [];
+          classTable.innerHTML = pc.length
+            ? "<table class='metric-table'><thead><tr><th>Class</th><th>EMA</th><th>n</th></tr></thead><tbody>" +
+              pc
+                .map((c) =>
+                  "<tr><td>" + esc(c.name) + " <span class='item-meta'>(" + esc(c.yolo_id) + ")</span></td><td>" + (100 * Number(c.ema_conf || 0)).toFixed(0) + "%</td><td>" + Number(c.n || 0) + "</td></tr>"
+                )
+                .join("") +
+              "</tbody></table>"
+            : "<p class='item-meta'>No class EMA yet.</p>";
+
+          draw(d.timeseries_48h);
+
+          const rqDir = d.review_queue_direction || [];
+          queueDir.innerHTML = rqDir.length
+            ? rqDir
+                .slice(0, 20)
+                .map(function (r) {
+                  const id = Number(r.id || 0);
+                  const sugg = (r.suggested_name || "").trim();
+                  return (
+                    "<article class='review-card' data-id='" +
+                    id +
+                    "' data-suggested='" +
+                    esc(sugg) +
+                    "' data-unknown='" +
+                    (r.unknown_item ? "1" : "0") +
+                    "' data-dir='pending' data-cls='" + esc(String(r.class_status || "pending")) + "'>" +
+                    (r.snapshot ? "<img class='review-snap' src='" + esc(r.snapshot) + "' alt='review clip'/>" : "<div class='item-meta'>No clip</div>") +
+                    "<div class='review-meta'><strong>Predicted:</strong> " +
+                    esc(r.direction || "?") +
+                    " · " +
+                    esc(r.name || "unknown") +
+                    (sugg ? " <span class='pill'>guess: " + esc(sugg) + "</span>" : "") +
+                    "<br/><strong>Reason:</strong> " +
+                    esc((r.reasons || []).join("+") || "uncertain") +
+                    "</div>" +
+                    "<div class='choice-row'>" +
+                    "<button class='choice-btn yes active review-choice' data-id='" + id + "' data-kind='dir' data-value='yes'>Yes</button>" +
+                    "<button class='choice-btn no review-choice' data-id='" + id + "' data-kind='dir' data-value='no'>No</button>" +
+                    "</div>" +
+                    "<div class='review-actions item-meta'>Answer direction only.</div>" +
+                    "</article>"
+                  );
+                })
+                .join("")
+            : "<p class='item-meta'>No pending direction reviews.</p>";
+
+          const rqCls = d.review_queue_classification || [];
+          queueCls.innerHTML = rqCls.length
+            ? rqCls
+                .slice(0, 20)
+                .map(function (r) {
+                  const id = Number(r.id || 0);
+                  const sugg = (r.suggested_name || "").trim();
+                  return (
+                    "<article class='review-card' data-id='" +
+                    id +
+                    "' data-suggested='" +
+                    esc(sugg) +
+                    "' data-unknown='" +
+                    (r.unknown_item ? "1" : "0") +
+                    "' data-dir='" + esc(String(r.direction_status || "pending")) + "' data-cls='pending'>" +
+                    (r.snapshot ? "<img class='review-snap' src='" + esc(r.snapshot) + "' alt='review clip'/>" : "<div class='item-meta'>No clip</div>") +
+                    "<div class='review-meta'><strong>Predicted class:</strong> " +
+                    esc(r.name || "unknown") +
+                    (sugg ? " <span class='pill'>guess: " + esc(sugg) + "</span>" : "") +
+                    "</div>" +
+                    "<div class='choice-row'>" +
+                    "<button class='choice-btn yes active review-choice' data-id='" + id + "' data-kind='cls' data-value='yes'>Yes</button>" +
+                    "<button class='choice-btn no review-choice' data-id='" + id + "' data-kind='cls' data-value='no'>No</button>" +
+                    "</div>" +
+                    "<label class='review-name-label'>Correction / final label (required if No)<input class='review-name-input' data-id='" + id + "' placeholder='e.g. water bottle' /></label>" +
+                    "</article>"
+                  );
+                })
+                .join("")
+            : "<p class='item-meta'>No pending classification reviews.</p>";
+        }
+
+        function submitCard(card, kind) {
+          const id = Number(card.getAttribute("data-id") || 0);
+          if (!id) return;
+          const dirRaw = String(card.getAttribute("data-dir") || "pending");
+          const clsRaw = String(card.getAttribute("data-cls") || "pending");
+          const dirOk = dirRaw === "yes";
+          const clsOk = clsRaw === "yes";
+          const inp = card.querySelector(".review-name-input");
+          const typed = inp && inp.value ? inp.value.trim() : "";
+          const suggested = String(card.getAttribute("data-suggested") || "").trim();
+          const unknown = card.getAttribute("data-unknown") === "1";
+          if (kind === "cls" && clsRaw === "no" && !typed) {
+            alert("Please type the corrected item name when classification is No.");
+            return;
+          }
+          if (kind === "cls" && clsRaw === "yes" && unknown && !(typed || suggested)) {
+            alert("Please provide a name (or keep a model guess) for this unknown item.");
+            return;
+          }
+          const finalName = (typed || suggested || "").trim();
+          const payload = {
+            correct: false,
+            directionCorrect: undefined,
+            classCorrect: undefined,
+            name: finalName,
+          };
+          if (kind === "dir") {
+            payload.directionCorrect = dirOk;
+            payload.correct = dirOk;
+          } else {
+            payload.classCorrect = clsOk;
+            payload.correct = clsOk;
+          }
+          sendReview(id, {
+            correct: payload.correct,
+            directionCorrect: payload.directionCorrect,
+            classCorrect: payload.classCorrect,
+            name: payload.name,
+          }).then(function (r) {
+            if (!r.ok) {
+              r.json().then((j) => alert((j && j.error) || "Could not save review."));
+              return;
+            }
+            tick();
+          });
+        }
+
+        function tick() {
+          fetch("/api/dashboard")
+            .then((r) => r.json())
+            .then((d) => {
+              if (hasActiveReviewInput()) return;
+              render(d);
+            })
+            .catch(() => {});
+        }
+
+        setInterval(tick, 2000);
+        tick();
+
+        function handleChoiceClick(e) {
+          const t = e.target;
+          if (!(t instanceof HTMLElement) || !t.classList.contains("review-choice")) return;
+          const card = t.closest(".review-card");
+          if (!card) return;
+          const kind = String(t.getAttribute("data-kind") || "");
+          const val = String(t.getAttribute("data-value") || "yes");
+          if (kind === "dir") card.setAttribute("data-dir", val);
+          if (kind === "cls") card.setAttribute("data-cls", val);
+          const row = t.closest(".choice-row");
+          if (row) {
+            row.querySelectorAll(".choice-btn").forEach((b) => b.classList.remove("active"));
+          }
+          t.classList.add("active");
+          submitCard(card, kind);
+        }
+        if (queueDir) queueDir.addEventListener("click", handleChoiceClick);
+        if (queueCls) queueCls.addEventListener("click", handleChoiceClick);
+      })();
+    </script>
+  </body>
+</html>

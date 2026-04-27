@@ -1,0 +1,39 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local runtime data
+data/
+
+# Large model weights / artifacts
+*.pt
+*.pth
+*.onnx
+*.engine
+
+# Logs
+*.log
+
+# Jupyter
+.ipynb_checkpoints/
